@@ -6,7 +6,7 @@ import Foundation
 /// because waiting for the storage would hold up the sensors.
 final class DriveWriter {
     let folder: URL
-    private let video, frames, imu, gps, arkit, log: FileHandle
+    private let video, frames, imu, gps, arkit, compass, log: FileHandle
     private var offset = 0
     private let syncQueue = DispatchQueue(label: "drive.sync", qos: .utility)
 
@@ -32,6 +32,7 @@ final class DriveWriter {
         imu = try open("imu.csv", "t,gx,gy,gz,ax,ay,az\n")
         gps = try open("gps.csv", "t,lat,lon,accuracy,speed,speed_accuracy,course,simulated\n")
         arkit = try open("arkit.csv", "t,x,y,z,qx,qy,qz,qw,state\n")
+        compass = try open("compass.csv", "t,heading,accuracy\n")
         log = try open("record.log")
     }
 
@@ -63,18 +64,24 @@ final class DriveWriter {
         try line(arkit, String(format: "%.6f,", t) + v.joined(separator: ",") + ",\(state)")
     }
 
+    /// heading: where the camera points, degrees clockwise from true north.
+    /// accuracy: 2 high, 1 medium, 0 low, -1 not calibrated.
+    func addCompass(_ t: Double, heading: Double, accuracy: Int) throws {
+        try line(compass, String(format: "%.3f,%.1f,%ld", t, heading, accuracy))
+    }
+
     func note(_ t: Double, _ message: String) {
         try? line(log, String(format: "%.1f ", t) + message)
     }
 
     func sync() {
-        let all = [video, frames, imu, gps, arkit, log]
+        let all = [video, frames, imu, gps, arkit, compass, log]
         syncQueue.async { all.forEach { try? $0.synchronize() } }
     }
 
     func close() {
         syncQueue.sync {
-            for f in [video, frames, imu, gps, arkit, log] {
+            for f in [video, frames, imu, gps, arkit, compass, log] {
                 try? f.synchronize()
                 try? f.close()
             }

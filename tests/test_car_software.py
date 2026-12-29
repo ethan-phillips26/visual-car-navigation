@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import cv2                                                      # noqa: E402
-from carnav import drive, live, roadmap, sensors                # noqa: E402
+from carnav import drive, live, phone, roadmap, sensors                # noqa: E402
 from carnav import filter as pf                             # noqa: E402
 from carnav.geo import Local                                    # noqa: E402
 
@@ -655,6 +655,134 @@ def test_phone_recording_with_simulated_location_is_refused():
         else:
             raise AssertionError("a simulated track was accepted")
         assert not os.path.exists(f"{d}/drive/ref.csv")
+
+
+def write_live(src, dst, seconds, stop):
+    """Writes the drive `src` to `dst` at the speed it was recorded, as the app does."""
+    jpeg = cv2.imencode(".jpg", np.random.default_rng(0).integers(0, 255, (180, 320), np.uint8))[1].tobytes()
+    os.makedirs(dst)
+    rows = []
+    out = {n: open(f"{dst}/{n}", "wb", buffering=0) for n in ("video.mjpeg", "frames.csv", "imu.csv", "gps.csv",
+                                                              "arkit.csv", "compass.csv")
+           if n == "video.mjpeg" or n == "frames.csv" or os.path.exists(f"{src}/{n}")}
+    for n in list(out)[1:]:
+        head, *lines = open(f"{src}/{n}").read().splitlines()
+        out[n].write((head + "\n").encode())
+        rows += [(float(l.split(",")[0]), n, l) for l in lines]
+    rows.sort(key=lambda r: r[0])
+    t0, begun, at = rows[0][0], time.monotonic(), 0
+    meta = open(f"{src}/meta.json").read()
+    for t, n, line in rows:
+        if t - t0 > seconds or stop.is_set():
+            break
+        time.sleep(max(t - t0 - (time.monotonic() - begun), 0))
+        if n == "frames.csv":
+            out["video.mjpeg"].write(jpeg)
+            line, at = f"{t:.6f},{at},{len(jpeg)}", at + len(jpeg)
+            if meta:
+                open(f"{dst}/meta.json", "w").write(meta)
+                meta = None
+        out[n].write((line + "\n").encode())
+    for f in out.values():
+        f.close()
+    return begun - t0       # phone clock -> time.monotonic()
+
+
+def test_phone_live_follows_a_new_drive():
+    import import_phone
+    with tmp() as d:
+        xs, ys = street_grid(f"{d}/map.json")
+        phone_drive(f"{d}/src", xs, ys)
+        stop = threading.Event()
+        write_live(f"{d}/src", f"{d}/phone/drive_0001", .3, stop)       # an old one, finished
+        source = phone.PhoneSensors(files=phone.LocalFiles(f"{d}/phone"), log=lambda m: None)
+        source.start()
+        time.sleep(.5)
+        assert not source.ready.is_set()
+        offset = []
+        writer = threading.Thread(target=lambda: offset.append(
+            write_live(f"{d}/src", f"{d}/phone/drive_0002", 14, stop)))
+        writer.start()
+        try:
+            assert source.wait_ready(stop)["camera"]["f"] == 280.0
+            events = list(source.events(stop, lambda: offset and time.monotonic() - offset[0] > 114.5))
+        finally:
+            stop.set()
+            source.stop()
+        by = {k: [e for e in events if e[0] == k] for k in ("imu", "frame", "speed", "gps")}
+        assert len(by["imu"]) > 1350 and len(by["gps"]) >= 13, {k: len(v) for k, v in by.items()}
+        ft = np.array([e[1] for e in by["frame"]])                      # soon after the start, then no gaps
+        assert ft[0] - offset[0] - 100 < 4 and ft[-1] - offset[0] > 113.5, (ft[0], ft[-1], offset)
+        assert np.diff(ft).max() < .11 and source.frames.dropped == 0, np.diff(ft).max()
+        assert by["frame"][0][2].shape == (180, 320)
+        t = np.array([e[1] for e in by["imu"]])
+        assert (np.diff(t) > 0).all()                                   # each reading once, in order
+        shift = by["gps"][3][1] - 103.0 - offset[0]
+        assert abs(shift) < .03, shift                                  # the clocks line up
+        pose = drive.read_csv(f"{d}/src/arkit.csv")                     # same speed as the import tool finds
+        at, av = import_phone.arkit_speed({k: v[pose["t"] < 113] for k, v in pose.items()})
+        n = min(len(at), len(by["speed"]))
+        assert n > 50 and [e[2] for e in by["speed"][:n]] == list(np.floor(av[:n] * 3.6 + 1e-6))
+
+
+def test_heading_sources_in_order():
+    import navigate
+    for given, captured, course, compass, want in ((5, 3, 7, 8, 5), (None, 3, 7, 8, 3), (None, None, 7, 8, 7),
+                                                   (None, None, None, 8, 8), (None, None, None, None, None)):
+        o = navigate.parser().parse_args(["--start-gps"] + ([] if given is None else ["--heading", str(given)]))
+        app = navigate.Navigate(o, {}, None, navigate.Logs(None), False, True, True, None, live_mode=True)
+        app.captured, app.t_first = captured, 0.0
+        app.feed(("gps", 1.0, LAT0, LON0, 5.0, 0.0 if course is None else 9.0, course or 0.0, True))
+        assert app.first_fix is None                            # simulated
+        app.feed(("gps", 1.0, LAT0, LON0, 5.0, 0.0 if course is None else 9.0, course or 0.0, False))
+        app.feed(("compass", 1.0, 99.0, 0))                     # not calibrated
+        if compass is not None:
+            app.feed(("compass", 1.1, float(compass), 1))
+        app.start_from_gps(20.0)
+        assert app.start["compass"] == want, (want, app.start)
+
+
+def test_navigate_live_from_the_phone():
+    import urllib.error
+    import urllib.request
+    with tmp() as d:
+        xs, ys = street_grid(f"{d}/map.json")
+        phone_drive(f"{d}/src", xs, ys)
+        with open(f"{d}/src/compass.csv", "w") as f:        # 8 degrees off, as a compass in a car may be
+            f.write("t,heading,accuracy\n" + "".join(f"{100 + k / 2:.3f},8.0,{min(k, 2) - 1}\n" for k in range(16)))
+        meta = json.load(open(f"{d}/src/meta.json"))
+        drive.write_json(f"{d}/src/meta.json", dict(meta, heading=3.0, mono_start=100.0))
+        os.makedirs(f"{d}/phone")
+        stop = threading.Event()
+        writer = threading.Thread(target=write_live, args=(f"{d}/src", f"{d}/phone/drive_0001", 27, stop))
+        p = subprocess.Popen([PY, os.path.join(ROOT, "tools/navigate.py"), "--map", f"{d}/map.json", "--phone",
+                              f"{d}/phone", "--start-gps", "--camera", "none", "--view", "--view-port", "18765"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(2)
+            writer.start()
+            time.sleep(23)
+
+            def get(path, **headers):
+                r = urllib.request.Request("http://127.0.0.1:18765" + path, headers=headers)
+                return urllib.request.urlopen(r, timeout=5).read()
+            state = json.loads(get("/state"))
+            assert state["error"] is not None and state["error"] < 40 and state["kmh"] > 10, state
+            assert len(json.loads(get("/roads"))) > 100 and get("/frame.jpg")[:2] == b"\xff\xd8"
+            try:
+                get("/state", Host="elsewhere.example")
+                raise AssertionError("answered a foreign host name")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403
+            p.send_signal(signal.SIGINT)
+            out, err = p.communicate(timeout=20)
+        finally:
+            stop.set()
+            p.kill()
+            writer.join()
+        assert p.returncode == 0 and "start position from the phone" in err and "heading 3 captured in the app" in err, err
+        assert float(err.split("median ")[1].split()[0]) < 25, err
+        assert len(out.splitlines()) > 10, out
 
 
 # ---- calibration -----------------------------------------------------------------------------------

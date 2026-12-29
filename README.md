@@ -143,13 +143,37 @@ the positioning can be tried without any other hardware. GitHub Actions builds i
 3. Copy the drive over USB. The sideloading tool may have changed the app's identifier; `list` shows it.
    ```
    .venv/bin/pymobiledevice3 apps list | grep -i carnav-recorder
-   .venv/bin/pymobiledevice3 apps pull --documents APP_ID drive_0001 drives/drive_0001
+   .venv/bin/pymobiledevice3 apps pull --documents APP_ID /Documents/drive_0001 drives
    ```
 4. Choose where the speed comes from (`gps`, `arkit` or `none`) and score it:
    ```
    .venv/bin/python tools/import_phone.py drives/drive_0001 --speed arkit
    .venv/bin/python tools/navigate.py --map map.npz --replay drives/drive_0001 >/dev/null
    ```
+
+## Navigate live with an iPhone
+
+The computer reads the app's files over USB while it records, so the app needs no change. It keeps
+recording as well: about 2 GB an hour on the phone.
+
+1. Open the app outside the car, point the back of the phone the way the car faces and tap Capture
+   heading. Mount the phone, plug it in and press Record. Check that data arrives:
+   ```
+   .venv/bin/python -m carnav.phone
+   ```
+2. Start it, then stay parked for 15 s. `--view` shows the position at http://127.0.0.1:8765.
+   ```
+   .venv/bin/python tools/navigate.py --map map.npz --phone --start-gps --view --log-dir logs >/dev/null
+   ```
+
+The way the car faces is the heading captured in the app, if the program starts within a minute of
+Record. Otherwise it is the compass in the mounted phone, which the car's metal and magnetic mounts can
+disturb. Check the heading it prints, and give `--heading DEG` (0 north, 90 east) if it is wrong.
+
+`--start-gps` takes only the start from the phone's GPS; use `--start LAT LON --heading DEG` to do
+without. After that GPS is only compared with, never used. Speed comes from ARKit unless
+`--phone-speed` says `gps` or `none`. The app must stay on the phone's screen, so Google Maps cannot be
+open on that phone's screen at the same time.
 
 ## Navigate
 
@@ -182,14 +206,16 @@ drive_0001/
 ```
 
 The iPhone app also writes `gps.csv` (position, accuracy, speed, course, and whether the location was
-simulated) and `arkit.csv` (position in metres, rotation, and state: 2 tracking, 1 limited, 0 none).
+simulated) and `arkit.csv` (position in metres, rotation, and state: 2 tracking, 1 limited, 0 none) and
+`compass.csv` (where the camera points, degrees from true north, and accuracy: 2 high to -1 uncalibrated).
 
 `t` is seconds on one monotonic clock shared by all files, not the time of day. Files are only appended
 to, and readers skip whatever a power cut left half written.
 
 `meta.json` keys: `camera` (`f`, `cx`, `cy`, `dist`, `size`, `height`, `calibrated`), `gyro_up` (unit
 vector pointing up, in the gyro's axes), `gyro_zero` (reading at rest, rad/s), `video`, `start`, `ref`,
-`mono_start` and `wall_start`.
+`mono_start` and `wall_start`. From the iPhone app also `heading` (the car's, captured before recording,
+degrees from true north) and `heading_accuracy`.
 
 ## Evaluation
 

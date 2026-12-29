@@ -5,6 +5,38 @@ struct ContentView: View {
     @AppStorage("cameraHeight") private var height = 1.25
 
     var body: some View {
+        if recorder.aiming { aim } else { record }
+    }
+
+    private var aim: some View {
+        VStack(spacing: 12) {
+            Text("Point the back of the phone the way the car is facing").font(.title2.bold())
+            Text("Hold it upright, away from the car's metal and any magnetic mount.")
+                .foregroundStyle(.secondary)
+            Text(recorder.heading?.text ?? "–").font(.system(size: 56, weight: .bold).monospacedDigit())
+            Text(compassHint).font(.footnote).foregroundStyle(.orange)
+            Button { recorder.capture() } label: {
+                Text("Capture heading").font(.title3.bold()).frame(width: 280)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(recorder.heading == nil)
+            Button("Skip") { recorder.skipHeading() }
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding()
+        .preferredColorScheme(.dark)
+    }
+
+    private var compassHint: String {
+        guard let heading = recorder.heading else {
+            return "No heading yet. Hold the phone upright and allow location access."
+        }
+        return heading.accuracy < 1 ? "The compass is not calibrated: move the phone in a figure of eight." : " "
+    }
+
+    private var record: some View {
         HStack(spacing: 16) {
             preview
             VStack(alignment: .leading, spacing: 8) {
@@ -15,6 +47,15 @@ struct ContentView: View {
                 }
                 if let problem = recorder.problem {
                     Text(problem).font(.footnote).foregroundStyle(.orange)
+                }
+                if !recorder.recording {
+                    HStack {
+                        Text("Car heading").foregroundStyle(.secondary)
+                        Spacer()
+                        Text(recorder.captured?.text ?? "not captured")
+                        Button("Redo") { recorder.redoHeading() }
+                    }
+                    .font(.footnote)
                 }
                 Stepper("Lens height \(height, specifier: "%.2f") m", value: $height, in: 0.5...3, step: 0.05)
                     .font(.footnote)

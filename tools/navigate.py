@@ -6,6 +6,7 @@
     tools/navigate.py --state state.json --set-start LAT LON HEADING   # where the car is now
     tools/navigate.py --map MAP --replay DRIVE            # a recording, as fast as possible
     tools/navigate.py --map MAP --fake DRIVE              # a recording through stand-in hardware, real time
+    tools/navigate.py --map MAP --phone --start-gps --view  # live from the iPhone app over USB
 
 Only "lat,lon" lines go to standard output. Messages go to standard error and the log folder.
 The start position comes from --start, else from the state file saved while driving.
@@ -32,7 +33,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from carnav import drive, live, roadmap, sensors      # noqa: E402
+from carnav import drive, live, phone, roadmap, sensors, view   # noqa: E402
 from carnav.geo import Local                          # noqa: E402
 
 D = math.radians
@@ -154,7 +155,8 @@ class Roads:
 class Navigate:
     """Takes sensor events in time order; the same for live sensors and recordings.
 
-    Events: ("speed", t, kmh), ("imu", t, gyro, accel), ("frame", t, grey), ("tick", t).
+    Events: ("speed", t, kmh), ("imu", t, gyro, accel), ("frame", t, grey), ("tick", t), and from the
+    phone ("gps", t, lat, lon, accuracy, speed, course, simulated) and ("compass", t, heading, accuracy).
     """
 
     def __init__(self, opts, rig, out, logs, use_camera, use_obd, use_gyro, start=None, live_mode=False,
@@ -180,6 +182,11 @@ class Navigate:
         self.step_ms = 0.0
         self.errors = []
         self.gyro_dps = 0.0
+        self.view = None
+        self.gps = self.gps_error = None    # last (t, lat, lon) of the phone's GPS, and the distance to it
+        self.gps_new = False
+        self.first_fix = self.compass = self.captured = None
+        self.past = deque(maxlen=60)        # recent estimates: GPS arrives late
 
     # ---- where to start -------------------------------------------------------------------------
     def poll_start(self, t):
@@ -229,6 +236,10 @@ class Navigate:
                 w = float(np.dot(ev[2], self.up))
                 self.gyro_dps = math.degrees(w)
                 self.nav.add_gyro(t, w)
+        elif kind == "gps":
+            self.phone_gps(t, *ev[2:])
+        elif kind == "compass" and ev[3] >= 1:      # calibrated at least roughly
+            self.compass = ev[2]
         if self.nav is None:
             if kind == "tick":
                 self.maybe_begin(t)
@@ -244,6 +255,51 @@ class Navigate:
             # not while frames are merely slow to process: a tick would overtake them
             if not self.use_camera or last is None or t - last > 1.0:
                 self.step(lambda: self.nav.tick(t))
+
+    def phone_gps(self, t, lat, lon, accuracy, speed, course, simulated):
+        """The phone's GPS gives the start if asked to, and a score. It never moves the position."""
+        if simulated or accuracy > 25:
+            return
+        self.gps, self.gps_new = (t, lat, lon), True
+        self.first_fix = self.first_fix or dict(accuracy=accuracy, lat=lat, lon=lon)
+        if speed > 3 and course >= 0:
+            self.first_fix = dict(accuracy=accuracy, lat=lat, lon=lon, course=course)
+
+    def start_from_gps(self, t):
+        """Position from the first good fix; heading from --heading, the app's first screen, GPS if moving, or the phone's compass."""
+        fix = self.first_fix
+        if fix is None:
+            return
+        compass, h0, how = self.o.heading, 10.0, "as given"
+        if compass is None and self.captured is not None:
+            compass, how = self.captured, "captured in the app"
+        if compass is None and "course" in fix:
+            compass, how = fix["course"], "from GPS"
+        if compass is None and self.compass is not None:
+            compass, h0, how = self.compass, 20.0, "from the phone's compass"
+        if compass is None:
+            if t - self.t_first < self.o.calib:
+                return
+            self.log("WARNING: heading unknown: the position can be on the wrong street until a few turns "
+                     "have been driven; give --heading DEG")
+        else:
+            self.log(f"heading {compass:.0f} {how}")
+        self.start = dict(lat=fix["lat"], lon=fix["lon"], compass=compass, p0=max(fix["accuracy"], 10.0), h0=h0,
+                          gyro_zero=None)
+        self.log(f"start position from the phone's GPS, within {fix['accuracy']:.0f} m; GPS is not used after this")
+
+    def compare_gps(self):
+        if not self.gps_new or self.past[-1].t < self.gps[0]:
+            return
+        self.gps_new = False
+        t, lat, lon = self.gps
+        if t < self.past[0].t:
+            return
+        times = [e.t for e in self.past]
+        dy = (np.interp(t, times, [e.lat for e in self.past]) - lat) * 110_990.0
+        dx = (np.interp(t, times, [e.lon for e in self.past]) - lon) * 111_320.0 * math.cos(D(lat))
+        self.gps_error = math.hypot(dx, dy)
+        self.errors.append(self.gps_error)
 
     def frame(self, t, grey):
         self.last["frame"] = t
@@ -263,12 +319,15 @@ class Navigate:
 
     # ---- start-up --------------------------------------------------------------------------------
     def maybe_begin(self, t):
+        if self.start is None and self.o.start_gps:
+            self.start_from_gps(t)
         if self.start is None:
             if not self.live_mode:
                 raise SystemExit("no start position: give --start, or a state file")
             if "start" not in self.silent:
                 self.silent.add("start")
-                self.log("waiting for a start position: tools/navigate.py --state "
+                self.log("waiting for the phone's GPS to give the start" if self.o.start_gps else
+                         "waiting for a start position: tools/navigate.py --state "
                          f"{self.o.state} --set-start LAT LON HEADING")
             return
         if self.restart:
@@ -388,6 +447,12 @@ class Navigate:
                       round(est.spread, 1), round(est.fit, 3), f"{lat:.7f}", f"{lon:.7f}", int(kmh),
                       round(self.gyro_dps, 2), self.frames, self.dropped, round(self.step_ms, 1))
         self.roads.update(est.lat, est.lon, self.nav)
+        self.past.append(est)
+        self.compare_gps()
+        recent = self.gps is not None and t - self.gps[0] < 5
+        if self.view:
+            self.view.update(est, self.roads.map, self.gps[1:] if recent else None,
+                             self.gps_error if recent else None)
         if self.o.state and t >= self.next_save:
             self.next_save = t + self.o.save_every
             self.save()
@@ -399,7 +464,8 @@ class Navigate:
             self.next_status = t + 30
             self.log(f"at {est.lat:.5f},{est.lon:.5f} heading {est.compass:.0f}, {est.speed * 3.6:.0f} km/h, "
                      f"uncertain {est.spread:.0f} m; {self.frames} frames, {self.dropped} dropped, "
-                     f"step {self.step_ms:.0f} ms")
+                     f"step {self.step_ms:.0f} ms" +
+                     (f"; GPS {self.gps_error:.0f} m away" if recent and self.gps_error is not None else ""))
         if self.truth is not None:
             tt, la, lo = self.truth
             if tt[0] - .5 <= t <= tt[-1] + .5:
@@ -482,8 +548,11 @@ def replay_events(folder, use_camera, use_obd, use_gyro, seconds=None, realtime=
 # =====================================================================================================
 
 def load_rig(path, size, log):
+    """path: a camera.json, or the contents of a drive's meta.json."""
     rig = {}
-    if path:
+    if isinstance(path, dict):
+        rig = dict(path)
+    elif path:
         with open(path) as f:
             rig = json.load(f)
     if not rig.get("camera"):
@@ -543,7 +612,7 @@ def parser():
     ap.add_argument("--state", help="file the position is saved to and started from")
     ap.add_argument("--log-dir")
     ap.add_argument("--start", nargs=2, type=float, metavar=("LAT", "LON"))
-    ap.add_argument("--heading", type=float, help="degrees clockwise from north, with --start")
+    ap.add_argument("--heading", type=float, help="degrees clockwise from north, with --start or --start-gps")
     ap.add_argument("--set-start", nargs=3, type=float, metavar=("LAT", "LON", "HEADING"))
     ap.add_argument("--camera", default="auto", help="auto, picamera, usb, usb:/dev/..., none")
     ap.add_argument("--obd", default="auto", help="auto, a serial port, none")
@@ -562,6 +631,12 @@ def parser():
     ap.add_argument("--replay", metavar="DRIVE")
     ap.add_argument("--realtime", action="store_true", help="with --replay: at the recorded speed")
     ap.add_argument("--fake", metavar="DRIVE", help="recorded sensors through the live code, in real time")
+    ap.add_argument("--phone", nargs="?", const="usb", metavar="FOLDER",
+                    help="live from the iPhone app over USB (or from a folder being written, for tests)")
+    ap.add_argument("--phone-speed", choices=("arkit", "gps", "none"), default="arkit")
+    ap.add_argument("--start-gps", action="store_true", help="with --phone: take only the start from its GPS")
+    ap.add_argument("--view", action="store_true", help="show the position on a page on this computer")
+    ap.add_argument("--view-port", type=int, default=8765)
     ap.add_argument("--seconds", type=float, help="stop after this long")
     return ap
 
@@ -587,13 +662,25 @@ def run(o, out_fd, stop=None):
         if os.path.exists(f"{folder}/ref.csv"):
             ref = drive.read_csv(f"{folder}/ref.csv")
             truth = (ref["t"], ref["lat"], ref["lon"])
+    source = None
+    if o.phone:
+        source = phone.PhoneSensors(o.phone_speed, None if o.phone == "usb" else phone.LocalFiles(o.phone), log)
+        source.start()
+        meta = source.wait_ready(stop)
+        if meta is None:
+            source.stop()
+            logs.close()
+            return None
+        size, rig_path = tuple(meta["camera"]["size"]), o.rig or meta
     rig = load_rig(rig_path, size, log)
-    start = first_start(o, meta, log)
+    start = None if o.start_gps else first_start(o, meta, log)
     if start is None and ref is not None and len(ref["t"]):
         start = ref_start(ref)
     use_camera = o.camera != "none"
     use_obd = o.obd != "none"
     use_gyro = o.imu != "none"
+    if o.phone:
+        use_obd = use_obd and o.phone_speed != "none"
     if folder:
         use_obd = use_obd and os.path.exists(f"{folder}/obd.csv")
         use_gyro = use_gyro and os.path.exists(f"{folder}/imu.csv")
@@ -628,17 +715,19 @@ def run(o, out_fd, stop=None):
         limit = min(t[-1] - t[0], o.seconds or 1e12)
         done = lambda: clock.source_now() - t[0] > limit + .5           # noqa: E731
     else:
-        if use_camera:
+        if use_camera and not o.phone:
             camera = lambda: sensors.open_camera(o.camera, size, o.fps, log=log)    # noqa: E731
-        if use_obd:
+        if use_obd and not o.phone:
             obd = lambda: sensors.connect_obd(o.obd)                    # noqa: E731
-        if use_gyro:
+        if use_gyro and not o.phone:
             imu = lambda: sensors.open_imu(o.imu)                       # noqa: E731
         if o.seconds:
             end = time.monotonic() + o.seconds
             done = lambda: time.monotonic() > end                       # noqa: E731
-    source = sensors.SensorSet(camera, obd, imu, o.fps, log)
-    source.start()
+    if source is None:
+        source = sensors.SensorSet(camera, obd, imu, o.fps, log)
+        source.start()
+    page = None
     try:
         if use_gyro and not source.wait_for_gyro():
             log("WARNING: no gyro found; going on without it")
@@ -647,6 +736,11 @@ def run(o, out_fd, stop=None):
         if start is not None:
             out.line(start["lat"], start["lon"])
         app = Navigate(o, rig, out, logs, use_camera, use_obd, use_gyro, start, live_mode=True, truth=truth)
+        if o.phone:
+            app.captured = meta.get("heading")
+        if o.view:
+            page = app.view = view.View(lambda: getattr(source, "jpeg", None), o.view_port)
+            log(f"open {page.url}")
         try:
             for ev in source.events(stop, done):
                 app.dropped = source.frames.dropped
@@ -655,6 +749,8 @@ def run(o, out_fd, stop=None):
             app.finish()
     finally:
         source.stop()
+        if page:
+            page.close()
         logs.close()
     return app
 
@@ -682,6 +778,10 @@ def main():
         raise SystemExit("--map is required")
     if o.replay and o.fake:
         raise SystemExit("--replay or --fake, not both")
+    if o.phone and (o.replay or o.fake):
+        raise SystemExit("--phone is live: not with --replay or --fake")
+    if o.start_gps and not o.phone:
+        raise SystemExit("--start-gps needs --phone")
     out_fd = os.dup(1)
     os.dup2(2, 1)           # anything else that prints (libraries too) goes to standard error
     stop = threading.Event()

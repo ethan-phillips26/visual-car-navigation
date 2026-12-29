@@ -15,6 +15,17 @@ struct Stats {
     var freeGB = 0.0
 }
 
+/// A compass reading: where the back of the phone points, degrees clockwise from true north.
+struct Heading: Equatable {
+    var degrees: Double
+    var accuracy: Int           // 2 high, 1 medium, 0 low, -1 not calibrated
+
+    var text: String {
+        let names = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
+        return String(format: "%.0f° ", degrees) + names[Int((degrees / 45).rounded()) % 8]
+    }
+}
+
 /// Records camera, motion sensors, GPS and ARKit's own tracking.
 ///
 /// All time stamps are seconds since the phone started, the clock ARKit and Core Motion already use.
@@ -27,12 +38,17 @@ final class Recorder: NSObject, ObservableObject {
     @Published private(set) var problem: String?
     /// Why the last recording ended by itself. Stays until the next one starts.
     @Published private(set) var notice: String?
+    /// The first screen, which captures the car's heading. The camera starts after it.
+    @Published private(set) var aiming = true
+    @Published private(set) var heading: Heading?       // now; nil while unknown or not held upright
+    @Published private(set) var captured: Heading?
 
     private static let width = 640
     private static let interval = 0.1           // seconds between stored pictures
     private static let jpegQuality = 0.9
     private static let gravity = 9.80665
     private static let minimumFreeGB = 1.0
+    private static let headingLasts = 600.0     // seconds: later the car may have moved
 
     private let session = ARSession()
     private let motion = CMMotionManager()
@@ -44,6 +60,8 @@ final class Recorder: NSObject, ObservableObject {
         return queue
     }()
     private var timer: Timer?
+    private var capturedAt = 0.0
+    private var compassAt = 0.0
     private var active = false
 
     // Used on `work` only.
@@ -84,8 +102,9 @@ final class Recorder: NSObject, ObservableObject {
             problem = "ARKit is not available on this phone."
             return
         }
-        runSession()
+        if !aiming { runSession() }
         startMotion()
+        startCompass()
         location.requestWhenInUseAuthorization()
         location.startUpdatingLocation()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -106,6 +125,7 @@ final class Recorder: NSObject, ObservableObject {
         session.pause()
         motion.stopGyroUpdates()
         motion.stopAccelerometerUpdates()
+        motion.stopDeviceMotionUpdates()
         location.stopUpdatingLocation()
         UIApplication.shared.isIdleTimerDisabled = false
     }
@@ -149,6 +169,70 @@ final class Recorder: NSObject, ObservableObject {
         }
     }
 
+    /// The compass, as the direction the camera points. Needs location access for true north.
+    private func startCompass() {
+        guard CMMotionManager.availableAttitudeReferenceFrames().contains(.xTrueNorthZVertical) else { return }
+        compassAt = Self.now()
+        motion.stopDeviceMotionUpdates()
+        motion.deviceMotionUpdateInterval = 0.2
+        motion.startDeviceMotionUpdates(using: .xTrueNorthZVertical, to: workOperations) { [weak self] data, _ in
+            guard let self, let data else { return }
+            let accuracy = Int(data.magneticField.accuracy.rawValue)
+            let reading = Self.cameraHeading(data).map { Heading(degrees: $0, accuracy: accuracy) }
+            DispatchQueue.main.async {
+                self.compassAt = Self.now()
+                self.heading = reading
+            }
+            if let reading {
+                self.save { try $0.addCompass(data.timestamp, heading: reading.degrees, accuracy: accuracy) }
+            }
+        }
+    }
+
+    /// Degrees clockwise from north, or nil when the camera points nearly straight up or down.
+    private static func cameraHeading(_ data: CMDeviceMotion) -> Double? {
+        let m = data.attitude.rotationMatrix
+        let up = -SIMD3(data.gravity.x, data.gravity.y, data.gravity.z)
+        // North and up in the phone's axes are the matrix's first and third rows, or its columns:
+        // gravity shows which.
+        let byRow = simd_dot(SIMD3(m.m31, m.m32, m.m33), up) > simd_dot(SIMD3(m.m13, m.m23, m.m33), up)
+        let north = byRow ? SIMD3(m.m11, m.m12, m.m13) : SIMD3(m.m11, m.m21, m.m31)
+        let east = simd_cross(north, up)
+        let camera = SIMD3(0.0, 0.0, -1.0)
+        let n = simd_dot(camera, north), e = simd_dot(camera, east)
+        guard hypot(n, e) > 0.5 else { return nil }
+        let degrees = atan2(e, n) * 180 / .pi
+        return degrees < 0 ? degrees + 360 : degrees
+    }
+
+    // MARK: - The car's heading
+
+    @MainActor func capture() {
+        guard let heading else { return }
+        captured = heading
+        capturedAt = Self.now()
+        startCamera()
+    }
+
+    @MainActor func skipHeading() {
+        captured = nil
+        startCamera()
+    }
+
+    /// Back to the first screen.
+    @MainActor func redoHeading() {
+        guard !recording else { return }
+        captured = nil
+        aiming = true
+        session.pause()
+        preview = nil
+    }
+
+    @MainActor private func startCamera() {
+        aiming = false
+        if active { runSession() }
+    }
+
     // MARK: - Recording
 
     @MainActor func start(height: Double) {
@@ -156,6 +240,8 @@ final class Recorder: NSObject, ObservableObject {
         recording = true
         problem = nil
         notice = nil
+        let carHeading = captured
+        captured = nil                  // for this drive only: the car moves now
         let device = "\(Self.model()) iOS \(UIDevice.current.systemVersion)"
         work.async {
             do {
@@ -166,6 +252,10 @@ final class Recorder: NSObject, ObservableObject {
                 self.nextFrame = now
                 self.meta = ["format": 1, "source": "phone", "device": device, "video": "video.mjpeg",
                              "mono_start": now, "wall_start": Date().timeIntervalSince1970]
+                if let carHeading {
+                    self.meta?["heading"] = carHeading.degrees
+                    self.meta?["heading_accuracy"] = carHeading.accuracy
+                }
                 self.writer = writer
                 writer.note(now, "recording on \(device), ARKit \(self.trackingName)")
             } catch {
@@ -214,6 +304,11 @@ final class Recorder: NSObject, ObservableObject {
     // MARK: - Status
 
     @MainActor private func everySecond() {
+        if captured != nil, Self.now() - capturedAt > Self.headingLasts { captured = nil }
+        if Self.now() - compassAt > 3 {     // for example started before location access was given
+            heading = nil
+            startCompass()
+        }
         let heat: String
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: heat = "normal"
@@ -347,7 +442,7 @@ extension Recorder: ARSessionDelegate {
         writer?.note(Self.now(), "ARKit failed: \(error.localizedDescription)")
         if (error as? ARError)?.code == .cameraUnauthorized { return }     // the status line says what to do
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            if self.active { self.runSession() }
+            if self.active && !self.aiming { self.runSession() }
         }
     }
 
