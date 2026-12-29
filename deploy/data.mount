@@ -1,0 +1,12 @@
+# The writable partition. Do not list it in /etc/fstab: overlayroot would put it into RAM too.
+[Unit]
+Description=Persistent data partition
+
+[Mount]
+What=/dev/disk/by-label/navdata
+Where=/data
+Type=ext4
+Options=noatime,commit=5
+
+[Install]
+WantedBy=multi-user.target

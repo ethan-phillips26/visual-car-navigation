@@ -1,0 +1,48 @@
+# Builds the iPhone recorder as an unsigned .ipa. The sideloading tool signs it during installation.
+name: ios
+
+on:
+  push:
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+        working-directory: ios
+      - name: Build
+        run: |
+          xcodebuild build \
+            -project ios/CarnavRecorder.xcodeproj \
+            -scheme CarnavRecorder \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package
+        run: |
+          mkdir -p ipa/Payload
+          cp -R build/Build/Products/Release-iphoneos/CarnavRecorder.app ipa/Payload/
+          (cd ipa && zip -qry ../CarnavRecorder-unsigned.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarnavRecorder-unsigned-ipa
+          path: CarnavRecorder-unsigned.ipa
+          retention-days: 14

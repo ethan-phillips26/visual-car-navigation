@@ -1,0 +1,8 @@
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pymobiledevice3==11.83.2
+pyserial==3.5
+remotezip==0.12.6
+requests==2.34.2
+scipy==1.18.1
+smbus2==0.6.1

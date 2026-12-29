@@ -1,0 +1,18 @@
+[Unit]
+Description=Visual car navigation (record or navigate, see /data/nav/nav.env)
+Wants=data.mount usbmuxd.service
+After=data.mount usbmuxd.service
+
+[Service]
+User=@USER@
+SupplementaryGroups=video i2c dialout plugdev
+WorkingDirectory=/opt/nav
+Environment=PYTHONUNBUFFERED=1 OPENBLAS_NUM_THREADS=1
+ExecStart=/opt/nav/deploy/run.sh
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
